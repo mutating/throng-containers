@@ -14,6 +14,7 @@ requires-python = ">=3.8"
 dependencies = [
     'throng>=0.0.16',
     'cantok>=0.0.42',
+    'skelet>=0.0.21',
     'testcontainers>=4.15.0',
 ]
 classifiers = [
