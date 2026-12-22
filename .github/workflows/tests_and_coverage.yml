@@ -79,3 +79,29 @@ jobs:
         THRONG_CONTAINERS_COVERAGE_BRANCH=true COVERAGE_PROCESS_START="$PWD/pyproject.toml" coverage run -m pytest -n auto --cache-clear --assert=plain
         coverage combine
         coverage report -m --fail-under=100
+
+  podman:
+    name: E2E against Podman
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v5
+      with:
+          python-version: '3.13'
+    - name: Install the library
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install . pytest
+    - name: Run e2e tests against Podman
+      shell: bash
+      run: |
+        sudo podman system service --time=0 unix:///run/podman/podman.sock &
+        for _ in $(seq 1 30); do
+          [ -S /run/podman/podman.sock ] && break
+          sleep 1
+        done
+        [ -S /run/podman/podman.sock ] || { echo 'The Podman socket did not appear.'; exit 1; }
+        sudo chmod 666 /run/podman/podman.sock
+        DOCKER_HOST=unix:///run/podman/podman.sock python -m pytest tests/e2e -v
