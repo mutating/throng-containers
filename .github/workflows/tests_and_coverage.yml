@@ -98,11 +98,24 @@ jobs:
     - name: Run e2e tests against Podman
       shell: bash
       run: |
-        sudo podman system service --time=0 unix:///run/podman/podman.sock &
+        # The rootful socket directory is normally created by the podman.socket
+        # systemd unit, which is not running here; podman does not create a
+        # parent directory for an explicit endpoint path, so make it first.
+        sudo mkdir -p /run/podman
+        # Capture the service output so a start failure is diagnosable instead of
+        # surfacing only as "the socket did not appear".
+        sudo podman system service --time=0 unix:///run/podman/podman.sock >/tmp/podman-service.log 2>&1 &
         for _ in $(seq 1 30); do
           [ -S /run/podman/podman.sock ] && break
           sleep 1
         done
-        [ -S /run/podman/podman.sock ] || { echo 'The Podman socket did not appear.'; exit 1; }
+        if [ ! -S /run/podman/podman.sock ]; then
+          echo 'The Podman socket did not appear.'
+          echo '--- podman system service log ---'
+          cat /tmp/podman-service.log
+          echo '--- podman info ---'
+          sudo podman info 2>&1 | head -40 || true
+          exit 1
+        fi
         sudo chmod 666 /run/podman/podman.sock
         DOCKER_HOST=unix:///run/podman/podman.sock python -m pytest tests/e2e -v
