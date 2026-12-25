@@ -25,6 +25,8 @@ class FakeExecStream:
         self._started = monotonic()
         self.closed = False
         self.close_error: Optional[BaseException] = None
+        self.close_unblocks = True
+        self.second_close_error: Optional[BaseException] = None
         self.close_calls = 0
 
     def push(self, out: Optional[bytes] = None, err: Optional[bytes] = None) -> None:
@@ -61,6 +63,13 @@ class FakeExecStream:
 
     def close(self) -> None:
         self.close_calls += 1
+        if self.close_calls > 1 and self.second_close_error is not None:
+            # Models a transport (Windows npipe) whose socket raises on a second close.
+            raise self.second_close_error
+        if self.close_error is not None and not self.close_unblocks:
+            # docker-py over an SSH transport raises before shutting the socket down, so a
+            # blocked reader stays blocked; model that instead of the lenient default below.
+            raise self.close_error
         with self._condition:
             self.closed = True
             self._condition.notify_all()
@@ -73,6 +82,13 @@ class FakeContainer:
         self.id = container_id
         self.remove_error = remove_error
         self.remove_calls: List[bool] = []
+        self.start_error: Optional[BaseException] = None
+        self.started = False
+
+    def start(self) -> None:
+        if self.start_error is not None:
+            raise self.start_error
+        self.started = True
 
     def remove(self, force: bool = False) -> bool:
         self.remove_calls.append(force)
@@ -83,17 +99,21 @@ class FakeContainer:
 
 class FakeContainers:
     def __init__(self) -> None:
-        self.run_calls: List[Dict[str, Any]] = []
+        self.create_calls: List[Dict[str, Any]] = []
         self.get_calls: List[str] = []
-        self.run_error: Optional[BaseException] = None
+        self.create_error: Optional[BaseException] = None
         self.get_error: Optional[BaseException] = None
+        self.image_not_found_once = False
         self.containers: Dict[str, FakeContainer] = {}
         self.counter = 0
 
-    def run(self, image: str, command: Optional[List[str]] = None, detach: bool = False, working_dir: Optional[str] = None, labels: Optional[Dict[str, str]] = None) -> FakeContainer:
-        self.run_calls.append({'image': image, 'command': command, 'detach': detach, 'working_dir': working_dir, 'labels': labels})
-        if self.run_error is not None:
-            raise self.run_error
+    def create(self, image: str, command: Optional[List[str]] = None, working_dir: Optional[str] = None, labels: Optional[Dict[str, str]] = None, init: bool = False) -> FakeContainer:
+        self.create_calls.append({'image': image, 'command': command, 'working_dir': working_dir, 'labels': labels, 'init': init})
+        if self.create_error is not None:
+            raise self.create_error
+        if self.image_not_found_once:
+            self.image_not_found_once = False
+            raise docker.errors.ImageNotFound(f'No such image: {image}')
         self.counter += 1
         container_id = f'fake-container-{self.counter}'
         container = FakeContainer(container_id)
@@ -173,10 +193,19 @@ class FakeApi:
         return True
 
 
+class FakeImages:
+    def __init__(self) -> None:
+        self.pull_calls: List[str] = []
+
+    def pull(self, image: str) -> None:
+        self.pull_calls.append(image)
+
+
 class FakeClient:
     def __init__(self) -> None:
         self.api = FakeApi()
         self.containers = FakeContainers()
+        self.images = FakeImages()
         self.close_calls = 0
         self.close_error: Optional[BaseException] = None
 

@@ -62,7 +62,7 @@ The state can later be fed to a new isolate, for example through `scope(state=..
 ## How it works
 
 1. The manager reads the source directory into a TAR archive (state). Exclusions configured for the manager are applied at this step.
-2. Creating an isolate starts a container from the configured image with a keep-alive command (`sleep infinity`) and its working directory set to `/work`.
+2. Creating an isolate starts a container from the configured image with a keep-alive command (`sleep infinity`) under an init process that reaps orphaned child processes, and its working directory set to `/work`.
 3. The state archive is extracted into `/work` inside the container.
 4. Every `run()` call executes the command with `bash -c` inside the container's working directory. Standard output and standard error are captured separately, and the command's exit code becomes the result's return code.
 5. `read()` packs the container's `/work` back into a TAR archive, applying the same exclusions.
@@ -136,7 +136,7 @@ The `packages` argument of the plugin installs Python packages into every create
 
 Installation is performed with `<python> -m pip install` inside the container, so the configured image must actually contain the configured interpreter. The default `ubuntu` image does not include Python; use an image such as `python:3.12-slim`, or install Python first through `prepare`.
 
-The `prepare` argument runs a series of commands inside the isolate before the first command of every task:
+The `prepare` argument runs a series of commands inside the isolate before its first command — with a `reuse=True` pool, once per container rather than once per task:
 
 ```python
 >>> manager = throng('.', prepare=['apt-get update', 'apt-get install -y git'])['containers']
@@ -156,10 +156,15 @@ Ordinary Docker failures (a missing image that cannot be pulled, an unreachable 
 ## Requirements and limitations
 
 - A running container engine that speaks the Docker Engine API: Docker, Colima, OrbStack, Podman (its API service exposes a Docker-compatible socket), or a remote daemon. Point the plugin at the engine with the standard `DOCKER_HOST` variable, or let it follow the current Docker CLI context.
-- The configured image must contain `bash` (commands are executed with `bash -c`) and `sleep` (used for the keep-alive process). The default `ubuntu` image satisfies both requirements.
+- The configured image must contain `bash` (commands are executed with `bash -c`), `sleep` (used for the keep-alive process), and the standard core utilities the cancellation handshake runs (`cat`, `mkdir`, `sed`, `tr`, `cut`). The default `ubuntu` image satisfies all of these.
 - The `packages` mechanism additionally requires the configured Python interpreter inside the image.
-- Containers are removed when isolates are destroyed, but a hard crash of the Python process (for example `kill -9`) can leave containers behind; `docker container prune` cleans them up.
-- Cancellation kills the command's process group; a process that re-creates its own session (`setsid`) or changes its process group is not killed.
+- The container engine creates the working directory `/work` as root, so an image whose default user is not root cannot write to it; use a root-based image or otherwise arrange for the working directory to be writable.
+- Exclusions are matched with git wildmatch semantics against paths relative to the working directory. The container-side `read()` applies this precisely; the host-side read delegates to throng's `read_directory`, which matches patterns against the full child path including the root prefix, so anchored patterns (those with a leading or internal slash, such as `sub/dir/` or `/file`, as opposed to a trailing-slash-only `dir/`) exclude nothing there unless the manager is rooted at the current directory (`.`).
+- Containers are removed when isolates are destroyed, but a hard crash of the Python process (for example `kill -9`), or an isolate still alive when the process exits, can leave containers behind. Leaked containers keep running, so `docker container prune` (which removes stopped containers only) does not clean them up; remove them with `for id in $(docker ps -aq --filter label=throng-containers-isolate); do docker rm -f "$id"; done`.
+- Cancellation kills the command's process group; a process that re-creates its own session (`setsid`) or changes its process group is not killed. A command that deletes `/tmp` together with the marker file the kill relies on is likewise not killed.
+- Symlinks whose relative targets point outside the working directory (for example `../escape-file`), and archive member names that escape the destination via `..` (for example `../escape-file`), are rejected by the container engine when a state is unpacked, so state containing them cannot be restored into a new isolate; absolute symlinks (for example `/etc/hosts`) and member names with `..` inside the path (for example `foo/../bar.txt`) are unpacked fine.
+- Restoring a state loses the setuid and setgid bits of hardlinked files, because the container engine re-chowns the shared inode when unpacking hardlinks (chown clears those bits but preserves the sticky bit); this is an engine limitation.
+- A state stores files, symlinks, and hardlinks, but not directories; the container engine recreates the parent directories with its default permissions when unpacking, so for example the mode of a private `0700` directory is not preserved across a round trip.
 - The plugin does not build images and does not manage registries; it only runs containers from existing or pullable images.
 
 ## Development

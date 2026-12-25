@@ -1,6 +1,7 @@
 """E2E tests for the container isolate: real commands in real containers."""
 
 import tarfile
+import time
 from io import BytesIO
 from typing import Dict, List, Optional
 
@@ -143,6 +144,72 @@ def test_a_pre_cancelled_token_does_not_execute_anything():
         assert result.success is False
         assert result.killed_by_token is True
         assert result.returncode is None
+    finally:
+        isolate.kill()
+
+
+def test_cancellation_kills_children_of_a_command_whose_name_has_a_space():
+    # The process group is read from /proc/<pid>/stat after the last ") ", because the
+    # command name may contain spaces; a fixed field position would misread the group and
+    # leave the command's children orphaned after a "successful" cancellation.
+    isolate = make_isolate()
+    try:
+        isolate.run('cp /bin/bash "/tmp/my sh"')
+        token = TimeoutToken(0.7)
+        result = isolate.run('exec "/tmp/my sh" -c \'sleep 30 & sleep 31; wait\'', token=token)
+        assert result.killed_by_token is True
+        time.sleep(0.5)
+        check = isolate.run('ps -eo args | grep "[s]leep 3" || echo NO-ORPHANS')
+        assert 'NO-ORPHANS' in check.stdout
+    finally:
+        isolate.kill()
+
+
+def test_cancellation_kills_children_of_a_command_whose_name_has_a_newline():
+    # The kernel writes the command name raw into /proc/<pid>/stat, so a newline in it
+    # splits the file into lines; the group parse flattens them first, or the fallback
+    # would kill only the group leader and orphan the command's children.
+    isolate = make_isolate()
+    try:
+        isolate.run("cp /bin/bash '/tmp/my\nsh'")
+        token = TimeoutToken(0.7)
+        result = isolate.run("exec '/tmp/my\nsh' -c 'sleep 30 & sleep 31; wait'", token=token)
+        assert result.killed_by_token is True
+        time.sleep(0.5)
+        check = isolate.run('ps -eo args | grep "[s]leep 3" || echo NO-ORPHANS')
+        assert 'NO-ORPHANS' in check.stdout
+    finally:
+        isolate.kill()
+
+
+def test_cancellation_kills_a_command_when_a_previous_command_wiped_tmp():
+    # The kill handshake writes its marker under /tmp. If an earlier command removed /tmp,
+    # the wrapper recreates it, so the marker stays writable and cancellation still kills
+    # the command instead of silently reporting killed_by_token while it survives.
+    isolate = make_isolate()
+    try:
+        isolate.run('rm -rf /tmp')
+        token = TimeoutToken(0.5)
+        result = isolate.run('sleep 30', token=token)
+        assert result.killed_by_token is True
+        assert result.returncode == 137
+        time.sleep(0.5)
+        check = isolate.run('ps -eo args | grep "[s]leep 3" || echo NO-ORPHANS')
+        assert 'NO-ORPHANS' in check.stdout
+    finally:
+        isolate.kill()
+
+
+def test_cancellation_kills_children_when_the_command_leader_already_exited():
+    # A command that backgrounds a child and exits right away leaves the marker's pid dead
+    # at cancel time. The process group outlives its leader, so the kill falls back to a
+    # group kill and still reaps the children instead of silently no-op-ing.
+    isolate = make_isolate()
+    try:
+        isolate.run('sleep 30 & echo leader-done', token=TimeoutToken(0.7))
+        time.sleep(0.5)
+        check = isolate.run('ps -eo args | grep "[s]leep 3" || echo NO-ORPHANS')
+        assert 'NO-ORPHANS' in check.stdout
     finally:
         isolate.kill()
 

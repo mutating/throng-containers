@@ -1,13 +1,16 @@
 """Unit tests for the container isolate: every Docker interaction is faked."""
 
 import shlex
+import sys
 import tarfile
+import threading
 from io import BytesIO
-from threading import Thread
+from pathlib import Path
 from time import sleep
 from typing import List, Optional, Tuple
 from unittest.mock import Mock
 
+import docker  # type: ignore[import-untyped]
 import pytest
 from cantok import AbstractToken, CancellationError, DefaultToken, SimpleToken
 from full_match import match
@@ -65,6 +68,15 @@ def read_tar(data: bytes) -> dict:
     return result
 
 
+def read_tar_metadata(data: bytes) -> dict:
+    """Return {name: (type, linkname)} without resolving links, so dangling targets are safe."""
+    result = {}
+    with tarfile.open(fileobj=BytesIO(data), mode='r:') as archive:
+        for member in archive.getmembers():
+            result[member.name] = (member.type, member.linkname)
+    return result
+
+
 # --- construction ---
 
 
@@ -74,12 +86,12 @@ def test_constructor_creates_container_and_restores_state(client: FakeClient):
     try:
         assert isolate.used is False
         assert isolate.exclude is None
-        run_call = client.containers.run_calls[0]
-        assert run_call['image'] == 'ubuntu'
-        assert run_call['command'] == ['sleep', 'infinity']
-        assert run_call['detach'] is True
-        assert run_call['working_dir'] == WORK_DIRECTORY
-        assert run_call['labels'] == {'throng-containers-isolate': isolate.get_id()}
+        create_call = client.containers.create_calls[0]
+        assert create_call['image'] == 'ubuntu'
+        assert create_call['command'] == ['sleep', 'infinity']
+        assert create_call['working_dir'] == WORK_DIRECTORY
+        assert create_call['labels'] == {'throng-containers-isolate': isolate.get_id()}
+        assert create_call['init'] is True
         assert client.api.put_archive_calls == [(isolate._container_id, WORK_DIRECTORY, state)]
     finally:
         isolate.kill()
@@ -97,7 +109,7 @@ def test_constructor_respects_custom_config(client: FakeClient):
     config = ConteinersConfig(image='alpine', python='/opt/python')
     isolate = make_isolate(config=config)
     try:
-        assert client.containers.run_calls[0]['image'] == 'alpine'
+        assert client.containers.create_calls[0]['image'] == 'alpine'
         assert isolate.config is config
     finally:
         isolate.kill()
@@ -105,7 +117,7 @@ def test_constructor_respects_custom_config(client: FakeClient):
 
 def test_constructor_cleans_up_when_container_creation_fails(client: FakeClient):
     error = OSError('cannot create')
-    client.containers.run_error = error
+    client.containers.create_error = error
     with pytest.raises(OSError, match='cannot create') as caught:
         make_isolate()
     assert caught.value is error
@@ -126,26 +138,59 @@ def test_constructor_cleans_up_when_state_restore_fails(client: FakeClient):
 def test_constructor_refuses_a_cancelled_token_before_creating_anything(client: FakeClient):
     with pytest.raises(CancellationError):
         make_isolate(token=SimpleToken(cancelled=True))
-    assert client.containers.run_calls == []
+    assert client.containers.create_calls == []
     assert client.close_calls == 1
 
 
 def test_constructor_cleans_up_when_token_is_cancelled_after_container_creation(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
     token = SimpleToken()
-    original_run = client.containers.run
+    original_create = client.containers.create
 
     def cancel_during_creation(*args, **kwargs):
-        container = original_run(*args, **kwargs)
+        container = original_create(*args, **kwargs)
         token.cancel()
         return container
 
-    monkeypatch.setattr(client.containers, 'run', cancel_during_creation)
+    monkeypatch.setattr(client.containers, 'create', cancel_during_creation)
     with pytest.raises(CancellationError):
         make_isolate(state=b'opaque', token=token)
     assert client.api.put_archive_calls == []
     container = client.containers.containers['fake-container-1']
     assert container.remove_calls == [True]
     assert client.close_calls == 1
+
+
+def test_constructor_cleans_up_when_the_container_fails_to_start(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
+    # The id is recorded right after create() and before start(); if start() fails the
+    # container is still removed by the cleanup instead of being orphaned.
+    error = docker.errors.APIError('start failed after create')
+    original_create = client.containers.create
+
+    def create_with_failing_start(*args, **kwargs):
+        container = original_create(*args, **kwargs)
+        container.start_error = error
+        return container
+
+    monkeypatch.setattr(client.containers, 'create', create_with_failing_start)
+    with pytest.raises(docker.errors.APIError) as caught:
+        make_isolate()
+    assert caught.value is error
+    container = client.containers.containers['fake-container-1']
+    assert container.remove_calls == [True]
+    assert client.close_calls == 1
+
+
+def test_constructor_pulls_a_missing_image_before_creating(client: FakeClient):
+    # containers.create() does not auto-pull a missing image the way containers.run() did;
+    # the plugin pulls it once and retries the create.
+    client.containers.image_not_found_once = True
+    isolate = make_isolate()
+    try:
+        assert client.images.pull_calls == ['ubuntu']
+        assert len(client.containers.create_calls) == 2
+        assert isolate.used is False
+    finally:
+        isolate.kill()
 
 
 def test_isolates_have_unique_ids():
@@ -176,7 +221,7 @@ def test_run_wraps_the_command_with_a_pid_marker(client: FakeClient):
         cmd = create_call['cmd']
         assert cmd[0] == 'bash'
         assert cmd[1] == '-c'
-        assert cmd[2].startswith('echo $$ > /tmp/.throng-containers-')
+        assert cmd[2].startswith('mkdir -p /tmp 2>/dev/null; echo $$ > /tmp/.throng-containers-')
         assert '.pid; exec bash -c ' in cmd[2]
         assert cmd[2].endswith(shlex.quote(command))
         assert client.api.exec_start_calls[0] == {'exec_id': 'fake-exec-1', 'stream': True, 'demux': True, 'detach': False}
@@ -261,7 +306,7 @@ def test_run_kills_the_command_when_the_token_is_cancelled(client: FakeClient):
             sleep(0.05)
             token.cancel()
 
-        Thread(target=cancel_soon, daemon=True).start()
+        threading.Thread(target=cancel_soon, daemon=True).start()
         result = isolate.run('echo started; sleep 60', token=token)
         assert result.success is False
         assert result.returncode == 137
@@ -288,7 +333,7 @@ def test_run_stays_usable_after_a_cancelled_command(client: FakeClient):
             sleep(0.05)
             token.cancel()
 
-        Thread(target=cancel_soon, daemon=True).start()
+        threading.Thread(target=cancel_soon, daemon=True).start()
         isolate.run('sleep 60', token=token)
         client.api.default_exit_code = 0
         def push_and_finish(stream):
@@ -321,10 +366,94 @@ def test_run_survives_failures_during_cancellation(client: FakeClient):
             sleep(0.05)
             token.cancel()
 
-        Thread(target=cancel_soon, daemon=True).start()
+        threading.Thread(target=cancel_soon, daemon=True).start()
         result = isolate.run('sleep 60', token=token)
         assert result.killed_by_token is True
         assert result.returncode == 137
+    finally:
+        isolate.kill()
+
+
+def test_run_survives_a_close_failure_over_ssh(client: FakeClient):
+    # docker-py raises DockerException (not OSError) when closing a cancellable stream over
+    # an SSH transport; the cancellation contract must still hold.
+    isolate = make_isolate()
+    try:
+        token = SimpleToken()
+        client.api.default_exit_code = 137
+
+        def break_follow_up_calls(stream):
+            stream.push(b'partial')
+            stream.close_error = docker.errors.DockerException('Cancellable streams not supported for the SSH protocol')
+            client.api.exec_create_error = OSError('cannot create exec')
+
+        client.api.on_stream_start = break_follow_up_calls
+
+        def cancel_soon():
+            sleep(0.05)
+            token.cancel()
+
+        threading.Thread(target=cancel_soon, daemon=True).start()
+        result = isolate.run('sleep 60', token=token)
+        assert result.killed_by_token is True
+        assert result.returncode == 137
+    finally:
+        isolate.kill()
+
+
+def test_run_returns_when_the_reader_stays_blocked_after_a_failed_close(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
+    # Over an SSH transport, close() raises before shutting the socket down, so the reader
+    # stays blocked; the bounded join must let run() return instead of waiting forever.
+    # The reader thread is therefore still alive when run() returns.
+    isolate = make_isolate()
+    try:
+        monkeypatch.setattr('throng_containers.isolate._EXIT_TIMEOUT', 0.1)
+        token = SimpleToken()
+        client.api.default_exit_code = 137
+
+        def block_and_break_close(stream):
+            stream.close_error = docker.errors.DockerException('Cancellable streams not supported for the SSH protocol')
+            stream.close_unblocks = False
+
+        client.api.on_stream_start = block_and_break_close
+
+        def cancel_soon():
+            sleep(0.05)
+            token.cancel()
+
+        threading.Thread(target=cancel_soon, daemon=True).start()
+        result = isolate.run('sleep 60', token=token)
+        assert result.killed_by_token is True
+        assert result.returncode == 137
+        assert any(thread.name == f'throng-containers-{isolate.id}' and thread.is_alive() for thread in threading.enumerate())
+    finally:
+        isolate.kill()
+
+
+def test_run_survives_a_transport_that_errors_on_a_second_close(client: FakeClient):
+    # On Windows/npipe, closing an already-closed socket raises a RuntimeError (neither an
+    # OSError nor a DockerException). The cancel path closes the stream exactly once, so the
+    # cancellation contract holds instead of the error escaping run().
+    isolate = make_isolate()
+    try:
+        token = SimpleToken()
+        client.api.default_exit_code = 137
+
+        def npipe_style(stream):
+            stream.push(b'partial')
+            stream.second_close_error = RuntimeError('Can not reuse socket after connection was closed.')
+
+        client.api.on_stream_start = npipe_style
+
+        def cancel_soon():
+            sleep(0.05)
+            token.cancel()
+
+        threading.Thread(target=cancel_soon, daemon=True).start()
+        result = isolate.run('sleep 60', token=token)
+        assert result.killed_by_token is True
+        assert result.returncode == 137
+        assert client.api.streams['fake-exec-1'].close_calls == 1
     finally:
         isolate.kill()
 
@@ -335,6 +464,33 @@ def test_run_propagates_a_stream_error_when_not_cancelled(client: FakeClient):
         error = OSError('stream broken')
         client.api.on_stream_start = lambda stream: stream.fail(error)
         with pytest.raises(OSError, match='stream broken') as caught:
+            isolate.run('command')
+        assert caught.value is error
+    finally:
+        isolate.kill()
+
+
+def test_run_propagates_an_exec_start_error(client: FakeClient):
+    # exec_start failing (before the reader starts) propagates instead of being swallowed.
+    isolate = make_isolate()
+    try:
+        error = OSError('exec start failed')
+        client.api.exec_start_error = error
+        with pytest.raises(OSError, match='exec start failed') as caught:
+            isolate.run('command')
+        assert caught.value is error
+    finally:
+        isolate.kill()
+
+
+def test_run_propagates_an_exec_inspect_error(client: FakeClient):
+    # exec_inspect failing inside _wait_for_exit propagates instead of being swallowed.
+    isolate = make_isolate()
+    try:
+        client.api.on_stream_start = lambda stream: stream.finish()
+        error = OSError('inspect failed')
+        client.api.exec_inspect_error = error
+        with pytest.raises(OSError, match='inspect failed') as caught:
             isolate.run('command')
         assert caught.value is error
     finally:
@@ -361,10 +517,50 @@ def test_run_swallows_a_stream_error_when_cancelled(client: FakeClient, monkeypa
             sleep(0.05)
             token.cancel()
 
-        Thread(target=cancel_soon, daemon=True).start()
+        threading.Thread(target=cancel_soon, daemon=True).start()
         result = isolate.run('sleep 60', token=token)
         assert result.killed_by_token is True
         assert result.success is False
+    finally:
+        isolate.kill()
+
+
+def test_run_closes_the_stream_on_keyboard_interrupt(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
+    # A bare Ctrl-C raises KeyboardInterrupt inside the poll loop. The finally block must
+    # close the stream (unblocking the reader) before joining it, or the interrupt would hang
+    # until the still-running command finished on its own.
+    isolate = make_isolate()
+    try:
+        # With no on_stream_start hook the fake stream stays empty, so the reader blocks
+        # and the poll loop reaches the patched sleep that raises the interrupt.
+        def interrupt(_interval):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr('throng_containers.isolate.sleep', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            isolate.run('sleep 60')
+        assert client.api.streams['fake-exec-1'].closed is True
+    finally:
+        isolate.kill()
+
+
+def test_the_keyboard_interrupt_survives_a_failing_stream_close(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
+    # If closing the stream fails (for example over an SSH transport), the interrupt must
+    # still propagate as a KeyboardInterrupt, not be replaced by the close failure.
+    isolate = make_isolate()
+    try:
+        def fail_close(stream):
+            stream.close_error = docker.errors.DockerException('Cancellable streams not supported for the SSH protocol')
+
+        client.api.on_stream_start = fail_close
+
+        def interrupt(_interval):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr('throng_containers.isolate.sleep', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            isolate.run('sleep 60')
+        assert client.api.streams['fake-exec-1'].closed is True
     finally:
         isolate.kill()
 
@@ -476,7 +672,95 @@ def test_read_without_exclusions_keeps_all_files(client: FakeClient):
         isolate.kill()
 
 
+def test_read_preserves_links_with_targets_absent_from_the_archive(client: FakeClient):
+    # Absolute and dangling symlinks have no member to resolve to; a hardlink points at an
+    # archive-internal name that must lose the prefix. None of these may raise while reading.
+    isolate = make_isolate()
+    try:
+        archive = build_tar([
+            ('work', 'dir', b''),
+            ('work/file.txt', 'file', b'data'),
+            ('work/abs', 'sym', b'/etc/hosts'),
+            ('work/dangling', 'sym', b'nowhere'),
+            ('work/hard-reg.bin', 'file', b'abc'),
+            ('work/hard-lnk.bin', 'lnk', b'work/hard-reg.bin'),
+        ])
+        client.api.archive_chunks = [archive]
+        assert read_tar_metadata(isolate.read()) == {
+            'file.txt': (tarfile.REGTYPE, ''),
+            'abs': (tarfile.SYMTYPE, '/etc/hosts'),
+            'dangling': (tarfile.SYMTYPE, 'nowhere'),
+            'hard-reg.bin': (tarfile.REGTYPE, ''),
+            'hard-lnk.bin': (tarfile.LNKTYPE, 'hard-reg.bin'),
+        }
+    finally:
+        isolate.kill()
+
+
+def test_read_drops_a_hardlink_whose_target_is_excluded(client: FakeClient):
+    # A hardlink whose target member is excluded would be left dangling, and docker's
+    # put_archive rejects the whole archive; such a hardlink must be dropped as well.
+    isolate = make_isolate(exclude=['a.txt'])
+    try:
+        archive = build_tar([
+            ('work', 'dir', b''),
+            ('work/a.txt', 'file', b'data'),
+            ('work/hard', 'lnk', b'work/a.txt'),
+            ('work/keep.txt', 'file', b'keep'),
+            ('work/keep-link', 'lnk', b'work/keep.txt'),
+        ])
+        client.api.archive_chunks = [archive]
+        assert read_tar_metadata(isolate.read()) == {
+            'keep.txt': (tarfile.REGTYPE, ''),
+            'keep-link': (tarfile.LNKTYPE, 'keep.txt'),
+        }
+    finally:
+        isolate.kill()
+
+
+def test_read_drops_a_hardlink_whose_target_is_a_special_file(client: FakeClient):
+    # A hardlink whose target is a special file (dropped by the filter, like an excluded
+    # target) would be left dangling and fail the whole restore, so it must be dropped too.
+    isolate = make_isolate()
+    try:
+        archive = build_tar([
+            ('work', 'dir', b''),
+            ('work/pipe', 'fifo', b''),
+            ('work/hard', 'lnk', b'work/pipe'),
+            ('work/keep.txt', 'file', b'keep'),
+        ])
+        client.api.archive_chunks = [archive]
+        assert read_tar_metadata(isolate.read()) == {
+            'keep.txt': (tarfile.REGTYPE, ''),
+        }
+    finally:
+        isolate.kill()
+
+
+def test_read_strips_the_prefix_from_non_ascii_names(client: FakeClient):
+    # Non-ASCII names are stored as PAX records; a rename leaving a stale pax "path" behind
+    # would keep the prefix and make a re-restore nest the file under /work/work/.
+    isolate = make_isolate()
+    try:
+        archive = build_tar([('work', 'dir', b''), ('work/plain.txt', 'file', b'p'), ('work/данные.txt', 'file', b'd')])
+        client.api.archive_chunks = [archive]
+        assert set(read_tar_metadata(isolate.read())) == {'plain.txt', 'данные.txt'}
+    finally:
+        isolate.kill()
+
+
 def test_read_of_an_empty_workdir_returns_an_empty_archive(client: FakeClient):
+    # A real engine returns an archive holding the work/ directory entry even when /work
+    # is empty; _filter_state drops the directory, leaving an archive without members.
+    isolate = make_isolate()
+    try:
+        client.api.archive_chunks = [build_tar([('work', 'dir', b'')])]
+        assert set(read_tar_metadata(isolate.read())) == set()
+    finally:
+        isolate.kill()
+
+
+def test_read_of_an_empty_stream_returns_it_unchanged(client: FakeClient):
     isolate = make_isolate()
     try:
         client.api.archive_chunks = [b'']
@@ -568,6 +852,70 @@ def test_kill_reports_and_retries_removal_failures(client: FakeClient):
     assert container.remove_calls == [True, True]
 
 
+def test_kill_propagates_an_unexpected_container_get_error(client: FakeClient):
+    # kill() tolerates NotFound and a 409, but any other get() error is a real failure.
+    isolate = make_isolate()
+    error = OSError('get failed')
+    client.containers.get_error = error
+    with pytest.raises(OSError, match='get failed') as caught:
+        isolate.kill()
+    assert caught.value is error
+    assert isolate.used is False
+    # Clear the error and kill cleanly so the isolate's eventual __del__ -> kill() does not
+    # re-raise (which would surface as an "Exception ignored in __del__" warning at GC time).
+    client.containers.get_error = None
+    isolate.kill()
+    assert isolate.used is True
+
+
+def test_kill_propagates_a_client_close_error(client: FakeClient):
+    # A failing client.close() propagates; the isolate is not marked used, so a retry can run.
+    isolate = make_isolate()
+    error = OSError('close failed')
+    client.close_error = error
+    with pytest.raises(OSError, match='close failed') as caught:
+        isolate.kill()
+    assert caught.value is error
+    assert isolate.used is False
+    # Clear the error and kill cleanly so the isolate's eventual __del__ -> kill() does not
+    # re-raise (which would surface as an "Exception ignored in __del__" warning at GC time).
+    client.close_error = None
+    isolate.kill()
+    assert isolate.used is True
+
+
+def test_kill_tolerates_a_removal_already_in_progress(client: FakeClient):
+    # A 409 means another actor is already removing the container (for example the README's
+    # leaked-container cleanup loop racing the isolate); that is the desired end state, so
+    # kill() treats it like NotFound instead of raising.
+    isolate = make_isolate()
+    container_id = isolate._container_id
+    assert container_id is not None
+    container = client.containers.containers[container_id]
+    container.remove_error = docker.errors.APIError('conflict', response=Mock(status_code=409))
+    isolate.kill()
+    assert isolate.used is True
+    assert client.close_calls == 1
+
+
+def test_kill_propagates_a_removal_error_that_is_not_a_conflict(client: FakeClient):
+    isolate = make_isolate()
+    container_id = isolate._container_id
+    assert container_id is not None
+    container = client.containers.containers[container_id]
+    error = docker.errors.APIError('server error', response=Mock(status_code=500))
+    container.remove_error = error
+    with pytest.raises(docker.errors.APIError) as caught:
+        isolate.kill()
+    assert caught.value is error
+    assert isolate.used is False
+    # Clear the error and kill cleanly so the isolate's eventual __del__ -> kill() does not
+    # re-raise (which would surface as an "Exception ignored in __del__" warning at GC time).
+    container.remove_error = None
+    isolate.kill()
+    assert isolate.used is True
+
+
 def test_kill_without_a_container_only_closes_the_client(client: FakeClient):
     isolate = make_isolate()
     isolate._container_id = None
@@ -575,6 +923,54 @@ def test_kill_without_a_container_only_closes_the_client(client: FakeClient):
     assert isolate.used is True
     assert client.containers.get_calls == []
     assert client.close_calls == 1
+
+
+def test_a_client_that_cannot_be_created_does_not_break_destruction(monkeypatch: pytest.MonkeyPatch):
+    def broken_from_env():
+        raise docker.errors.DockerException('daemon unreachable')
+
+    monkeypatch.setattr(docker, 'from_env', broken_from_env)
+    with pytest.raises(docker.errors.DockerException, match='daemon unreachable'):
+        make_isolate()
+
+
+def test_kill_skips_docker_cleanup_during_interpreter_shutdown(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
+    # The docker module is torn down during interpreter shutdown; cleanup is skipped there
+    # rather than risking an exception escaping from __del__.
+    isolate = make_isolate()
+    monkeypatch.setattr(sys, 'is_finalizing', lambda: True)
+    isolate.kill()
+    assert isolate.used is True
+    assert client.containers.get_calls == []
+    assert client.close_calls == 0
+
+
+def test_kill_skips_cleanup_when_the_shutdown_check_itself_fails(client: FakeClient, monkeypatch: pytest.MonkeyPatch):
+    # Late in interpreter shutdown the sys module global can be cleared to None, so the
+    # is_finalizing() check itself raises; kill() must treat that as finalizing (skip the
+    # cleanup) instead of letting the error escape from __del__.
+    isolate = make_isolate()
+    monkeypatch.setattr('throng_containers.isolate.sys', None)
+    isolate.kill()
+    assert isolate.used is True
+    assert client.containers.get_calls == []
+    assert client.close_calls == 0
+
+
+def test_kill_tolerates_an_isolate_that_was_never_initialized():
+    # __init__ can fail before assigning the lock (for example, an argument-binding error);
+    # __del__ then calls kill() on a bare object, which must not raise.
+    isolate = ContainersIsolate.__new__(ContainersIsolate)
+    assert isolate.kill() is None
+
+
+def test_kill_tolerates_an_isolate_interrupted_mid_construction():
+    # An interrupt can land between assigning the lock and the used flag; __del__ then calls
+    # kill() on an object with a lock but no used flag, which must not raise.
+    isolate = ContainersIsolate.__new__(ContainersIsolate)
+    isolate.lock = threading.Lock()
+    assert isolate.kill() is None
+    assert isolate.used is True
 
 
 # --- installing packages ---
@@ -642,6 +1038,32 @@ def test_install_reports_a_failed_package(monkeypatch: pytest.MonkeyPatch):
             isolate.install('broken')
         assert caught.value.result is failure
         assert "installation of package 'broken' failed" in str(caught.value)
+    finally:
+        isolate.kill()
+
+
+def test_install_raises_interrupted_when_a_package_command_is_cancelled(monkeypatch: pytest.MonkeyPatch):
+    isolate = make_isolate()
+    try:
+        # A command killed by the token reports success=False; the cancellation must be
+        # classified as an interruption, not as a broken package.
+        killed = ContainersResult(False, 137, None, None, True)
+        run = Mock(return_value=killed)
+        monkeypatch.setattr(isolate, 'run', run)
+        with pytest.raises(InterruptedInstallationError, match=match("The installation of package 'mypkg' has been cancelled.")):
+            isolate.install('mypkg')
+        run.assert_called_once()
+    finally:
+        isolate.kill()
+
+
+def test_install_quotes_a_python_path_containing_spaces(monkeypatch: pytest.MonkeyPatch):
+    isolate = make_isolate(config=ConteinersConfig(python=Path('/opt/my python')))
+    try:
+        run = Mock(return_value=ContainersResult(True, 0))
+        monkeypatch.setattr(isolate, 'run', run)
+        isolate.install('six')
+        assert run.call_args.args[0] == "'/opt/my python' -m pip install six"
     finally:
         isolate.kill()
 
