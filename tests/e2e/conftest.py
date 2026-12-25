@@ -22,6 +22,28 @@ def require_docker() -> None:
         client.close()
 
 
+@pytest.fixture(scope='session')
+def podman_runtime() -> bool:
+    """Tell whether the e2e suite runs against Podman rather than Docker.
+
+    Podman ends an exec's output stream when the exec'd process exits even if
+    child processes still hold the output file descriptors, while Docker keeps
+    it open for as long as any fd holder lives. Tests that rely on the Docker
+    stream lifetime therefore have to skip under Podman.
+    """
+    try:
+        client = docker.from_env()
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        version = client.version()
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        client.close()
+    return 'podman' in str(version).lower()
+
+
 @pytest.fixture(autouse=True)
 def clean_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Give every test an isolated working directory without plugin environment variables."""
