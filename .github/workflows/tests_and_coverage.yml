@@ -45,6 +45,24 @@ jobs:
       shell: bash
       run: uv pip install --system .
 
+    - name: Pre-pull the default image
+      shell: bash
+      run: |
+        # The e2e tests create isolates from the default `ubuntu` image. On a fresh
+        # runner it is not cached, and the on-demand pull inside the tests proved
+        # unreliable on the Windows Docker Desktop runner; pull it up front (with
+        # retries, since Docker Desktop may still be initializing) so the tests find
+        # it locally.
+        for attempt in 1 2 3 4 5; do
+          if docker pull ubuntu:latest; then
+            exit 0
+          fi
+          echo "docker pull attempt $attempt failed; retrying in 10s"
+          sleep 10
+        done
+        echo 'failed to pre-pull ubuntu:latest'
+        exit 1
+
     - name: Print all libs
       shell: bash
       run: uv pip list --system
@@ -98,23 +116,20 @@ jobs:
     - name: Run e2e tests against Podman
       shell: bash
       run: |
-        # The rootful socket directory is normally created by the podman.socket
-        # systemd unit, which is not running here; podman does not create a
-        # parent directory for an explicit endpoint path, so make it first.
-        sudo mkdir -p /run/podman
-        # Capture the service output so a start failure is diagnosable instead of
-        # surfacing only as "the socket did not appear".
-        sudo podman system service --time=0 unix:///run/podman/podman.sock >/tmp/podman-service.log 2>&1 &
+        # Use systemd socket activation (the canonical pattern on GitHub runners):
+        # podman.socket listens on /run/podman/podman.sock and podman.service is
+        # started on the first connection. A direct background `podman system service`
+        # proved unreliable on the ubuntu-26.04 runner (no socket, and its output goes
+        # to journald rather than stdout, so it could not even be diagnosed).
+        sudo systemctl start podman.socket
         for _ in $(seq 1 30); do
           [ -S /run/podman/podman.sock ] && break
           sleep 1
         done
         if [ ! -S /run/podman/podman.sock ]; then
           echo 'The Podman socket did not appear.'
-          echo '--- podman system service log ---'
-          cat /tmp/podman-service.log
-          echo '--- podman info ---'
-          sudo podman info 2>&1 | head -40 || true
+          systemctl status podman.socket --no-pager --lines=30 || true
+          sudo journalctl -u podman.socket -u podman.service --no-pager -n 40 || true
           exit 1
         fi
         sudo chmod 666 /run/podman/podman.sock
