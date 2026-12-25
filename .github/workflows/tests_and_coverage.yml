@@ -16,6 +16,13 @@ jobs:
             python-version: '3.8'
           - os: ubuntu-latest
             python-version: '3.9'
+          # docker-py requires pywin32 on Windows, and pywin32 publishes no
+          # free-threaded (cp3XXt) wheels, so the dependency resolver cannot
+          # install it on free-threaded Windows interpreters.
+          - os: windows-latest
+            python-version: '3.14t'
+          - os: windows-latest
+            python-version: '3.15t'
         include:
           - os: ubuntu-24.04
             python-version: '3.8'
@@ -46,13 +53,17 @@ jobs:
       run: uv pip install --system .
 
     - name: Pre-pull the default image
+      if: runner.os == 'Windows'
       shell: bash
       run: |
         # The e2e tests create isolates from the default `ubuntu` image. On a fresh
-        # runner it is not cached, and the on-demand pull inside the tests proved
-        # unreliable on the Windows Docker Desktop runner; pull it up front (with
-        # retries, since Docker Desktop may still be initializing) so the tests find
-        # it locally.
+        # Windows runner it is not cached, and the on-demand pull inside docker-py
+        # does not surface daemon-side pull errors (it consumes the pull stream
+        # without checking for error frames), so every test failed with a confusing
+        # ImageNotFound. Pull the image up front (with retries, since Docker Desktop
+        # may still be initializing) so the tests find it locally; on failure, dump
+        # the daemon state to tell apart e.g. Windows-vs-Linux container mode or a
+        # registry rate limit.
         for attempt in 1 2 3 4 5; do
           if docker pull ubuntu:latest; then
             exit 0
@@ -61,6 +72,8 @@ jobs:
           sleep 10
         done
         echo 'failed to pre-pull ubuntu:latest'
+        docker version || true
+        docker info || true
         exit 1
 
     - name: Print all libs
@@ -122,15 +135,26 @@ jobs:
         # proved unreliable on the ubuntu-26.04 runner (no socket, and its output goes
         # to journald rather than stdout, so it could not even be diagnosed).
         sudo systemctl start podman.socket
+        # systemd reports the socket as listening, but the runner user cannot always
+        # stat it (the /run/podman directory may not be traversable for it), so wait
+        # for the socket from root's point of view, then normalize the permissions.
         for _ in $(seq 1 30); do
-          [ -S /run/podman/podman.sock ] && break
+          sudo test -S /run/podman/podman.sock && break
           sleep 1
         done
-        if [ ! -S /run/podman/podman.sock ]; then
+        if ! sudo test -S /run/podman/podman.sock; then
           echo 'The Podman socket did not appear.'
           systemctl status podman.socket --no-pager --lines=30 || true
           sudo journalctl -u podman.socket -u podman.service --no-pager -n 40 || true
+          sudo ls -la /run/podman 2>&1 || true
           exit 1
         fi
-        sudo chmod 666 /run/podman/podman.sock
+        sudo chmod 0755 /run/podman
+        sudo chmod 0666 /run/podman/podman.sock
+        if [ ! -S /run/podman/podman.sock ]; then
+          echo 'The Podman socket is still not visible to the runner user.'
+          id
+          ls -ld /run /run/podman /run/podman/podman.sock 2>&1 || true
+          exit 1
+        fi
         DOCKER_HOST=unix:///run/podman/podman.sock python -m pytest tests/e2e -v
