@@ -9,13 +9,19 @@ import pytest
 
 @pytest.fixture(autouse=True, scope='session')
 def require_docker() -> None:
-    """Skip the whole suite when no Docker daemon can be reached."""
+    """Skip the whole suite when no usable Docker daemon can be reached."""
     try:
         client = docker.from_env()
     except Exception as error:  # noqa: BLE001
         pytest.skip(f'Docker is unavailable: {error}')
     try:
         client.ping()
+        # The e2e isolates run Linux images. Hosted Windows runners ship a
+        # Windows-containers-only daemon that cannot pull them, so the suite
+        # has to skip there instead of failing every test with ImageNotFound.
+        ostype = client.info().get('OSType')
+        if ostype != 'linux':
+            pytest.skip(f'The Docker daemon cannot run Linux containers (OSType: {ostype})')
     except Exception as error:  # noqa: BLE001
         pytest.skip(f'Docker daemon cannot be reached: {error}')
     finally:

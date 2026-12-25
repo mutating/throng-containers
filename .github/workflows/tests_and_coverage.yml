@@ -52,30 +52,6 @@ jobs:
       shell: bash
       run: uv pip install --system .
 
-    - name: Pre-pull the default image
-      if: runner.os == 'Windows'
-      shell: bash
-      run: |
-        # The e2e tests create isolates from the default `ubuntu` image. On a fresh
-        # Windows runner it is not cached, and the on-demand pull inside docker-py
-        # does not surface daemon-side pull errors (it consumes the pull stream
-        # without checking for error frames), so every test failed with a confusing
-        # ImageNotFound. Pull the image up front (with retries, since Docker Desktop
-        # may still be initializing) so the tests find it locally; on failure, dump
-        # the daemon state to tell apart e.g. Windows-vs-Linux container mode or a
-        # registry rate limit.
-        for attempt in 1 2 3 4 5; do
-          if docker pull ubuntu:latest; then
-            exit 0
-          fi
-          echo "docker pull attempt $attempt failed; retrying in 10s"
-          sleep 10
-        done
-        echo 'failed to pre-pull ubuntu:latest'
-        docker version || true
-        docker info || true
-        exit 1
-
     - name: Print all libs
       shell: bash
       run: uv pip list --system
